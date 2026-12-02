@@ -76,7 +76,10 @@ typedef enum { MC2_IDLE, MC2_MARK, MC2_SWEEP, MC2_EVAC } Mc2Phase;
     F(released_windows) F(evacuated_windows) F(copied_words)            \
     F(remset_slots) F(groups) F(slices) F(slice_ns) F(max_slice_ns)     \
     F(max_snapshot_ns) F(max_finish_ns) F(max_evac_ns)                  \
-    F(dead_offheap) F(fallback_majors)
+    F(dead_offheap) F(fallback_majors)                                  \
+    F(mark_ns) F(sweep_ns) F(evac_ns) F(snapshot_words)                 \
+    F(evac_batches) F(evac_young_words) F(evac_s2_words) F(sweep_s2_words) \
+    F(sweep_s2_ns) F(offheap_ns)
 
 typedef struct {
 #define MC2_STAT_FIELD(N) Uint64 N;
@@ -795,7 +798,9 @@ mc2_sweep_work(Process *p, Sint budget)
 #endif
 
     if (!m->oh_done) {
+        ErtsMonotonicTime t = erts_get_monotonic_time(NULL);
         budget = mc2_offheap_work(p, budget);
+        m->st.offheap_ns += ERTS_MONOTONIC_TO_NSEC(erts_get_monotonic_time(NULL) - t);
         if (!m->oh_done)
             return budget;
     }
@@ -819,16 +824,19 @@ mc2_sweep_work(Process *p, Sint budget)
 
     if (m->sweep_win >= n) {
         Eterm *top = p->old_htop;
+        ErtsMonotonicTime t = erts_get_monotonic_time(NULL);
         c.src_group = 0;
         while (budget > 0 && m->s2_cursor < top) {
             Eterm *end = MIN(m->s2_cursor + budget, top);
             Eterm *hp = mc2_record_scan(&c, m->s2_cursor, end);
             budget -= hp - m->s2_cursor;
             m->st.swept_words += hp - m->s2_cursor;
+            m->st.sweep_s2_words += hp - m->s2_cursor;
             m->s2_cursor = hp;
         }
         if (m->s2_cursor >= top)
             m->phase = MC2_EVAC;
+        m->st.sweep_s2_ns += ERTS_MONOTONIC_TO_NSEC(erts_get_monotonic_time(NULL) - t);
     }
     return budget;
 }
@@ -961,6 +969,9 @@ mc2_evacuate_groups(Process *p, Eterm *objv, int nobj, Sint budget)
     while (hp < c.top)
         hp = mc2_evac_scan(&c, hp, c.top);
     work = (p->htop - p->heap) + (dest - m->s2_cursor) + rs_n + 2 * (c.top - dest);
+    m->st.evac_batches++;
+    m->st.evac_young_words += p->htop - p->heap;
+    m->st.evac_s2_words += dest - m->s2_cursor;
 
     ASSERT(c.top <= m->limit);
     m->st.copied_words += c.top - dest;
@@ -1148,6 +1159,8 @@ mc2_after_minor(Process *p, Eterm *objv, int nobj, Uint promoted)
         mc2_snapshot(p, objv, nobj);
         ns = mc2_elapsed_ns(start);
         m->st.max_snapshot_ns = MAX(m->st.max_snapshot_ns, ns);
+        m->st.mark_ns += ns;
+        m->st.snapshot_words += m->snap - m->base;
     }
 
     if (m->phase == MC2_EVAC) {
@@ -1155,19 +1168,25 @@ mc2_after_minor(Process *p, Eterm *objv, int nobj, Uint promoted)
         budget -= mc2_evacuate_groups(p, objv, nobj, budget);
         ns = mc2_elapsed_ns(t);
         m->st.max_evac_ns = MAX(m->st.max_evac_ns, ns);
+        m->st.evac_ns += ns;
         budget = 0;
     }
     if (m->phase == MC2_MARK) {
+        ErtsMonotonicTime t = erts_get_monotonic_time(NULL);
         budget = mc2_mark_work(m, budget);
         if (!m->gray.n) {
-            ErtsMonotonicTime t = erts_get_monotonic_time(NULL);
+            ErtsMonotonicTime t2 = erts_get_monotonic_time(NULL);
             mc2_mark_finish(p);
-            ns = mc2_elapsed_ns(t);
+            ns = mc2_elapsed_ns(t2);
             m->st.max_finish_ns = MAX(m->st.max_finish_ns, ns);
         }
+        m->st.mark_ns += mc2_elapsed_ns(t);
     }
-    if (m->phase == MC2_SWEEP && budget > 0)
+    if (m->phase == MC2_SWEEP && budget > 0) {
+        ErtsMonotonicTime t = erts_get_monotonic_time(NULL);
         budget = mc2_sweep_work(p, budget);
+        m->st.sweep_ns += mc2_elapsed_ns(t);
+    }
 
     if (m->phase != MC2_IDLE && erts_old_heap_used(p) > m->trigger + 2 * m->headroom) {
         p->flags |= F_NEED_FULLSWEEP;
