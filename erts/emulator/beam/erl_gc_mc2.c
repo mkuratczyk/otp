@@ -103,6 +103,7 @@ struct erts_mc2 {
     int oh_done;
     Uint ngroups, next_group;
     Uint trigger;
+    Uint headroom;    /* growth allowed between cycles */
     Mc2Stats st;
 };
 
@@ -270,7 +271,8 @@ mc2_set_trigger(Process *p)
 {
     ErtsMc2 *m = p->mc2;
     Uint used = erts_old_heap_used(p);
-    m->trigger = used + MAX(used / 100 * mc2_conf.grow_pct, 16 * m->wwords);
+    m->headroom = MAX(used / 100 * mc2_conf.grow_pct, 16 * m->wwords);
+    m->trigger = used + m->headroom;
 }
 
 static ErtsMc2 *
@@ -1133,8 +1135,14 @@ mc2_after_minor(Process *p, Eterm *objv, int nobj, Uint promoted)
         return 0;
 
     start = erts_get_monotonic_time(NULL);
-    initial = budget = MIN(mc2_conf.max_work,
-                           MAX(mc2_conf.min_work, mc2_conf.work_factor * promoted));
+    budget = MAX(mc2_conf.min_work, mc2_conf.work_factor * promoted);
+    /* Respect the pause cap until the cycle falls behind, then catch up
+     * rather than fall back to a full sweep. */
+    if (used < m->trigger + m->headroom / 2)
+        budget = MIN(budget, mc2_conf.max_work);
+    else
+        budget *= 2;
+    initial = budget;
 
     if (m->phase == MC2_IDLE) {
         mc2_snapshot(p, objv, nobj);
@@ -1161,7 +1169,7 @@ mc2_after_minor(Process *p, Eterm *objv, int nobj, Uint promoted)
     if (m->phase == MC2_SWEEP && budget > 0)
         budget = mc2_sweep_work(p, budget);
 
-    if (m->phase != MC2_IDLE && erts_old_heap_used(p) > 2 * m->trigger) {
+    if (m->phase != MC2_IDLE && erts_old_heap_used(p) > m->trigger + 2 * m->headroom) {
         p->flags |= F_NEED_FULLSWEEP;
         m->st.fallback_majors++;
     }
