@@ -108,6 +108,9 @@ struct erts_mc2 {
     Uint ngroups, next_group;
     Uint trigger;
     Uint headroom;    /* growth allowed between cycles */
+    Uint lazy;        /* headroom multiplier, raised while cycles reclaim little */
+    Uint cyc_used, cyc_freed;
+    Uint64 cyc_copied;
     Mc2Stats st;
 };
 
@@ -276,7 +279,7 @@ mc2_set_trigger(Process *p)
 {
     ErtsMc2 *m = p->mc2;
     Uint used = erts_old_heap_used(p);
-    m->headroom = MAX(used / 100 * mc2_conf.grow_pct, 16 * m->wwords);
+    m->headroom = MAX(used / 100 * mc2_conf.grow_pct * MAX(m->lazy, 1), 16 * m->wwords);
     m->trigger = used + m->headroom;
 }
 
@@ -517,6 +520,9 @@ mc2_snapshot(Process *p, Eterm *objv, int nobj)
     Mc2Ctx c = {m, NULL, 0, 0, 0, 0, NULL};
 
     m->snap = c.snap = p->old_htop;
+    m->cyc_used = erts_old_heap_used(p);
+    m->cyc_freed = m->freed;
+    m->cyc_copied = m->st.copied_words;
     mc2_table_cover(m, m->snap);
     n = mc2_used_windows(m, m->snap);
     for (i = 0; i < n; i++) {
@@ -1044,6 +1050,17 @@ static void
 mc2_finish_cycle(Process *p)
 {
     ErtsMc2 *m = p->mc2;
+    {
+        /* A cycle that reclaims much less than the headroom it waited for
+         * means garbage accumulates slowly, so wait longer for the next. */
+        Uint reclaimed = m->freed - m->cyc_freed;
+        Uint copied = (Uint) (m->st.copied_words - m->cyc_copied);
+        reclaimed = reclaimed > copied ? reclaimed - copied : 0;
+        if ((Uint64) reclaimed * 400 < (Uint64) m->cyc_used * mc2_conf.grow_pct)
+            m->lazy = MIN(MAX(m->lazy, 1) * 2, 4);
+        else
+            m->lazy = 1;
+    }
     mc2_clear_cycle(m);
     m->st.cycles++;
     mc2_set_trigger(p);
