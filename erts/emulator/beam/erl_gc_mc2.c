@@ -124,7 +124,10 @@ static struct {
     Uint64 region_words;
     Uint auto_min_words;
     Uint auto_window_words;
-} mc2_conf = {50, 1 << 17, 4, 1 << 14, 50, 1 << 19, (Uint64) 1 << 33, 0, 1 << 15};
+    Uint frag_pct;    /* old-generation size bound, relative to live data */
+} mc2_conf = {30, 1 << 17, 4, 1 << 14, 50, 1 << 19, (Uint64) 1 << 33, 0, 1 << 15, 200};
+
+#define MC2_MAX_LIVE_PCT 75
 
 typedef struct {
     ErtsMc2 *m;
@@ -718,6 +721,7 @@ mc2_mark_finish(Process *p)
     ErtsMc2 *m = p->mc2;
     Uint full = (Uint) (m->snap - m->base) >> m->shift;
     Uint i, n = 0, group = 0, group_live = 0;
+    Uint64 used = 0, live = 0;
     Mc2Win **cands;
 
     /* Writable binaries can move between lists during minor collections,
@@ -727,12 +731,26 @@ mc2_mark_finish(Process *p)
     cands = erts_alloc(ERTS_ALC_T_MC2_HEAP, (full + 1) * sizeof(Mc2Win *));
     for (i = 0; i < full; i++) {
         Mc2Win *w = &m->win[i];
-        if (w->flags & (MC2_FREED | MC2_COVERED))
+        if (w->flags & MC2_FREED)
             continue;
-        if ((Uint64) w->live * 100 < (Uint64) m->wwords * mc2_conf.live_pct)
+        used += m->wwords;
+        live += w->live;
+        if (w->flags & MC2_COVERED)
+            continue;
+        if ((Uint64) w->live * 100 < (Uint64) m->wwords * MAX(mc2_conf.live_pct, MC2_MAX_LIVE_PCT))
             cands[n++] = w;
     }
     qsort(cands, n, sizeof(Mc2Win *), mc2_cmp_live);
+    /* Denser windows are only taken while fragmentation is above the bound,
+     * which keeps windows just above live_pct from piling up. */
+    for (i = 0; i < n; i++) {
+        Mc2Win *w = cands[i];
+        if ((Uint64) w->live * 100 >= (Uint64) m->wwords * mc2_conf.live_pct
+            && (Uint64) used * 100 <= (Uint64) live * mc2_conf.frag_pct)
+            break;
+        used -= m->wwords - w->live;
+    }
+    n = i;
     for (i = 0; i < n; i++) {
         Mc2Win *w = cands[i];
         if (!group || (group_live && group_live + w->live > mc2_conf.group_words)) {
@@ -1435,19 +1453,20 @@ erts_mc2_set_state(Process *p, Eterm what, Eterm value)
     }
     if (ERTS_IS_ATOM_STR("mc2_config", what)) {
         Eterm *tp;
-        Uint v[6], n;
+        Uint v[7], n;
         int i;
         if (!is_tuple(value))
             return am_badarg;
         tp = tuple_val(value);
         n = arityval(tp[0]);
-        if (n != 5 && n != 6)
+        if (n < 5 || n > 7)
             return am_badarg;
         v[5] = mc2_conf.max_work;
+        v[6] = mc2_conf.frag_pct;
         for (i = 0; i < (int) n; i++)
             if (!term_to_Uint(tp[i + 1], &v[i]))
                 return am_badarg;
-        if (v[0] > 100 || !v[1] || !v[3])
+        if (v[0] > 100 || !v[1] || !v[3] || v[6] < 100)
             return am_badarg;
         mc2_conf.live_pct = v[0];
         mc2_conf.group_words = v[1];
@@ -1455,6 +1474,7 @@ erts_mc2_set_state(Process *p, Eterm what, Eterm value)
         mc2_conf.min_work = v[3];
         mc2_conf.grow_pct = v[4];
         mc2_conf.max_work = MAX(v[5], v[3]);
+        mc2_conf.frag_pct = v[6];
         return am_true;
     }
     return THE_NON_VALUE;
