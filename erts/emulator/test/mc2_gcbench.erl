@@ -1,11 +1,13 @@
 -module(mc2_gcbench).
 -export([main/1]).
 
-%% erl -noshell -run mc2_gcbench main Mode Workload Seconds [Window LivePct GroupWords WorkFactor MinWork GrowPct MaxWork]
+%% erl -noshell -run mc2_gcbench main Mode Workload Seconds [Window LivePct GroupWords WorkFactor MinWork GrowPct [MaxWork [FragPct]]]
 %% Mode: stock | layout | mc2
 %% Workloads:
 %%   stable  - 300k-entry map, hot 1% updated at 4096/s, temp garbage per update
 %%   churn   - 300k-entry map, all entries replaced, saturation
+%%   skewed  - 300k-entry map, random keys, 90% of updates to 10% of keys, saturation
+%%   tree    - 200k-entry gb_tree, random keys replaced, saturation
 %%   fifo    - 64k-message queue (256 B refc binaries), in/out at saturation
 %%   drain   - repeatedly fill a 262144-message queue, then drain it
 main([Mode0, Workload0, Secs0 | Conf]) ->
@@ -47,7 +49,7 @@ main([Mode0, Workload0, Secs0 | Conf]) ->
     receive {ready, Worker} -> ok end,
     Tracer = spawn(fun() -> tracer(#{}, []) end),
     erlang:trace(Worker, true, [garbage_collection, monotonic_timestamp, {tracer, Tracer}]),
-    Mem = spawn(fun() -> mem_sampler(Worker, 0) end),
+    Mem = spawn(fun() -> mem_sampler(Worker, {0, 0, 0}) end),
     T0 = erlang:monotonic_time(microsecond),
     Worker ! go,
     {Ops, Stats} = receive {done, O, _, S} -> {O, S} end,
@@ -57,8 +59,8 @@ main([Mode0, Workload0, Secs0 | Conf]) ->
     Tracer ! {stop, self()},
     Pauses = receive {pauses, P} -> P end,
     Mem ! {stop, self()},
-    PeakWords = receive {peak, PW} -> PW end,
-    report(Mode, Workload, Ops, T1 - T0, Pauses, PeakWords, Stats),
+    {PeakWords, YoungSum, Samples} = receive {peak, PW} -> PW end,
+    report(Mode, Workload, Ops, T1 - T0, Pauses, PeakWords, YoungSum div max(1, Samples), Stats),
     halt().
 
 tracer(Start, Acc) ->
@@ -80,16 +82,17 @@ tracer(Start, Acc) ->
 
 flush_trace() -> receive {trace_ts, _, _, _, _} -> flush_trace() after 100 -> ok end.
 
-mem_sampler(Pid, Peak) ->
-    receive {stop, From} -> From ! {peak, Peak}
+mem_sampler(Pid, {Peak, YoungSum, N} = Acc) ->
+    receive {stop, From} -> From ! {peak, Acc}
     after 20 ->
-        case erlang:process_info(Pid, total_heap_size) of
-            {total_heap_size, W} -> mem_sampler(Pid, max(Peak, W));
-            undefined -> mem_sampler(Pid, Peak)
+        case erlang:process_info(Pid, [total_heap_size, heap_size]) of
+            [{total_heap_size, W}, {heap_size, Y}] ->
+                mem_sampler(Pid, {max(Peak, W), YoungSum + Y, N + 1});
+            undefined -> mem_sampler(Pid, Acc)
         end
     end.
 
-report(Mode, Workload, Ops, Us, Pauses, PeakWords, Stats) ->
+report(Mode, Workload, Ops, Us, Pauses, PeakWords, AvgYoung, Stats) ->
     All = lists:sort([D || {_, D} <- Pauses]),
     Majors = [D || {major, D} <- Pauses],
     N = length(All),
@@ -97,23 +100,29 @@ report(Mode, Workload, Ops, Us, Pauses, PeakWords, Stats) ->
              (_) -> 0.0 end,
     Total = lists:sum(All) / 1.0e6,
     io:format("~s ~s ops/s=~w gcs=~p majors=~p gc_ms=~.1f "
-              "p50=~.3f p99=~.3f p999=~.3f max=~.3f peak_mb=~.1f~n",
+              "p50=~.3f p99=~.3f p999=~.3f max=~.3f peak_mb=~.1f young_mb=~.1f~n",
               [Mode, Workload, round(Ops / (Us / 1.0e6)), N, length(Majors), Total,
                Pct(0.5), Pct(0.99), Pct(0.999), Pct(1.0),
-               PeakWords * 8 / 1048576]),
+               PeakWords * 8 / 1048576, AvgYoung * 8 / 1048576]),
     case maps:size(Stats) of
         0 -> ok;
         _ ->
             Keys = [cycles, aborted, fallback_majors, released_windows, evacuated_windows,
                     copied_words, groups, remset_slots, dead_offheap, max_slice_ns,
-                    max_snapshot_ns, max_finish_ns, max_evac_ns, slice_ns, slices],
+                    max_snapshot_ns, max_finish_ns, max_evac_ns, slice_ns, slices,
+                    snapshot_words, marked_words, swept_words, mark_ns, sweep_ns, evac_ns,
+                    evac_batches, evac_young_words, evac_s2_words,
+                    sweep_s2_words, sweep_s2_ns, offheap_ns],
             io:format("  ~p~n", [[{K, maps:get(K, Stats)} || K <- Keys]])
     end.
 
 -define(N, 300000).
+-define(T, 200000).
 
 setup(stable) -> maps:from_list([{I, value(I)} || I <- lists:seq(1, ?N)]);
 setup(churn) -> maps:from_list([{I, value(I)} || I <- lists:seq(1, ?N)]);
+setup(skewed) -> maps:from_list([{I, value(I)} || I <- lists:seq(1, ?N)]);
+setup(tree) -> gb_trees:from_orddict([{I, value(I)} || I <- lists:seq(1, ?T)]);
 setup(fifo) -> queue:from_list([msg(I) || I <- lists:seq(1, 65536)]);
 setup(drain) -> {queue:new(), 0}.
 
@@ -142,6 +151,15 @@ step(stable, Map, I) ->
     Map#{(I rem (?N div 100)) + 1 := value(Sum + I)};
 step(churn, Map, I) ->
     Map#{(I rem ?N) + 1 := value(I)};
+step(skewed, Map, I) ->
+    R = scramble(I),
+    K = case I rem 10 of
+            0 -> R rem ?N;
+            _ -> R rem (?N div 10)
+        end,
+    Map#{K + 1 := value(I)};
+step(tree, T, I) ->
+    gb_trees:update(scramble(I) rem ?T + 1, value(I), T);
 step(fifo, Q0, I) ->
     {{value, _}, Q1} = queue:out(Q0),
     queue:in(msg(I), Q1);
@@ -156,6 +174,8 @@ step(drain, {Q0, NegLen}, _I) ->
         0 -> {Q1, 0};
         L -> {Q1, L}
     end.
+
+scramble(I) -> (I * 2654435761) band 16#7FFFFFFF.
 
 %% 4096 updates/s offered: sleep when ahead of schedule.
 pace(I) ->
