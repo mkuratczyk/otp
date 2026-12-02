@@ -98,7 +98,8 @@ struct erts_mc2 {
     Eterm *snap;
     Uint sweep_win;
     Eterm *s2_cursor;
-    Mc2Vec gray;
+    Mc2Vec gray;      /* FIFO from gray_head, which matches the copy order */
+    Uint gray_head;
     Mc2Vec *rs;
     struct erl_off_heap_header **oh_group;  /* live off-heap headers per group */
     Uint *glive;                            /* live words per group */
@@ -245,6 +246,7 @@ mc2_clear_cycle(ErtsMc2 *m)
         w->cover_end = NULL;
     }
     mc2_vec_free(&m->gray);
+    m->gray_head = 0;
     if (m->rs) {
         for (i = 0; i <= m->ngroups; i++)
             mc2_vec_free(&m->rs[i]);
@@ -362,6 +364,28 @@ mc2_detach(Process *p)
         return hp;                                                      \
     }
 
+#if defined(__GNUC__)
+#  define MC2_PREFETCH(P) __builtin_prefetch((P))
+#else
+#  define MC2_PREFETCH(P) ((void) 0)
+#endif
+#define MC2_PREFETCH_DIST 8
+
+static ERTS_INLINE void
+mc2_gray_push(ErtsMc2 *m, Eterm t)
+{
+    Mc2Vec *g = &m->gray;
+    if (g->n == g->cap && m->gray_head && m->gray_head >= g->n / 2) {
+        g->n -= m->gray_head;
+        sys_memmove(g->v, g->v + m->gray_head, g->n * sizeof(UWord));
+        m->gray_head = 0;
+    }
+    if (g->n < g->cap)
+        g->v[g->n++] = t;
+    else
+        mc2_vec_push(g, t);
+}
+
 static ERTS_INLINE Eterm *
 mc2_target(Mc2Ctx *c, Eterm t)
 {
@@ -395,7 +419,7 @@ mc2_mark_visit(Mc2Ctx *c, Eterm *slot, ErlSubBits *sb)
     bit = (UWord) 1 << (off & 63);
     if (!(w->marks[off >> 6] & bit)) {
         w->marks[off >> 6] |= bit;
-        mc2_vec_push(&m->gray, t);
+        mc2_gray_push(m, t);
     }
 }
 
@@ -512,13 +536,15 @@ static Sint
 mc2_mark_work(ErtsMc2 *m, Sint budget)
 {
     Mc2Ctx c = {m, m->snap, 0, 0, 0, 0, NULL};
-    while (budget > 0 && m->gray.n) {
-        Eterm t = (Eterm) m->gray.v[--m->gray.n];
+    while (budget > 0 && m->gray_head < m->gray.n) {
+        Eterm t = (Eterm) m->gray.v[m->gray_head++];
         Eterm *o = ptr_val(t);
         Uint sz = is_list(t) ? 2 : gc_boxed_payload_words(o, *o) + 1;
         Uint i = mc2_widx(m, o), k;
         Eterm *oe = o + sz;
 
+        if (m->gray_head + MC2_PREFETCH_DIST < m->gray.n)
+            MC2_PREFETCH(ptr_val(m->gray.v[m->gray_head + MC2_PREFETCH_DIST]));
         m->win[i].live += sz;
         for (k = i + 1; mc2_wstart(m, k) < oe; k++) {
             m->win[k].flags |= MC2_COVERED;
@@ -529,6 +555,8 @@ mc2_mark_work(ErtsMc2 *m, Sint budget)
         budget -= sz;
         m->st.marked_words += sz;
     }
+    if (m->gray_head == m->gray.n)
+        m->gray_head = m->gray.n = 0;
     return budget;
 }
 
