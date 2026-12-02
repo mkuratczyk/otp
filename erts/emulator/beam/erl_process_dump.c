@@ -132,8 +132,7 @@ Uint erts_process_memory(Process *p, int include_sigs_in_transit)
     size += (p->heap_sz + p->mbuf_sz) * sizeof(Eterm);
     if (p->abandoned_heap)
         size += (p->hend - p->heap) * sizeof(Eterm);
-    if (p->old_hend && p->old_heap)
-        size += (p->old_hend - p->old_heap) * sizeof(Eterm);
+    size += erts_old_heap_capacity(p) * sizeof(Eterm);
 
     if (!include_sigs_in_transit) {
         /*

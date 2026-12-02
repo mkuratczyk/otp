@@ -1619,11 +1619,11 @@ monitor_long_gc_session(Process *p, Uint time, ErtsTraceSession* session)
     };
     const UWord values[] = {
 	time,
-	OLD_HEAP(p) ? OLD_HEND(p) - OLD_HEAP(p) : 0,
+	erts_old_heap_capacity(p),
 	HEAP_SIZE(p),
 	MBUF_SIZE(p),
 	STACK_START(p) - p->stop,
-	OLD_HEAP(p) ? OLD_HTOP(p) - OLD_HEAP(p) : 0,
+	erts_old_heap_used(p),
 	HEAP_TOP(p) - HEAP_START(p)
     };
 #ifdef DEBUG
@@ -1689,11 +1689,11 @@ monitor_large_heap_session(Process *p, ErtsTraceSession *session)
 	am_heap_size
     };
     UWord values[] = {
-	OLD_HEAP(p) ? OLD_HEND(p) - OLD_HEAP(p) : 0,
+	erts_old_heap_capacity(p),
 	HEAP_SIZE(p),
 	MBUF_SIZE(p),
 	STACK_START(p) - p->stop,
-	OLD_HEAP(p) ? OLD_HTOP(p) - OLD_HEAP(p) : 0,
+	erts_old_heap_used(p),
 	HEAP_TOP(p) - HEAP_START(p)
     };
 #ifdef DEBUG

@@ -264,6 +264,7 @@ erts_cache_dirty_shadow_proc(Process *sproc)
     sproc->old_hend = c_p->old_hend;
     sproc->old_htop = c_p->old_htop;
     sproc->old_heap = c_p->old_heap;
+    sproc->mc2 = c_p->mc2;
     sproc->mbuf = NULL;
     sproc->mbuf_sz = 0;
     ERTS_INIT_OFF_HEAP(&sproc->off_heap);

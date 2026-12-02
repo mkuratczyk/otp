@@ -55,16 +55,11 @@ ERTS_GLB_INLINE void move_cons(Eterm *ERTS_RESTRICT ptr, Eterm car, Eterm **hpp,
 }
 #endif
 
-ERTS_GLB_INLINE Eterm* move_boxed(Eterm *ERTS_RESTRICT ptr, Eterm hdr, Eterm **hpp,
-                                  Eterm *orig);
+ERTS_GLB_INLINE Uint gc_boxed_payload_words(Eterm *ptr, Eterm hdr);
 #if ERTS_GLB_INLINE_INCL_FUNC_DEF
-ERTS_GLB_INLINE Eterm* move_boxed(Eterm *ERTS_RESTRICT ptr, Eterm hdr, Eterm **hpp,
-                                  Eterm *orig)
+ERTS_GLB_INLINE Uint gc_boxed_payload_words(Eterm *ptr, Eterm hdr)
 {
-    Eterm gval;
-    Sint nelts;
-    Eterm *ERTS_RESTRICT htop = *hpp;
-
+    Uint nelts;
     ASSERT(is_header(hdr));
     nelts = header_arity(hdr);
     switch ((hdr) & _HEADER_SUBTAG_MASK) {
@@ -79,6 +74,21 @@ ERTS_GLB_INLINE Eterm* move_boxed(Eterm *ERTS_RESTRICT ptr, Eterm hdr, Eterm **h
         nelts += fun_num_free((ErlFunThing*)(ptr));
         break;
     }
+    return nelts;
+}
+#endif
+
+ERTS_GLB_INLINE Eterm* move_boxed(Eterm *ERTS_RESTRICT ptr, Eterm hdr, Eterm **hpp,
+                                  Eterm *orig);
+#if ERTS_GLB_INLINE_INCL_FUNC_DEF
+ERTS_GLB_INLINE Eterm* move_boxed(Eterm *ERTS_RESTRICT ptr, Eterm hdr, Eterm **hpp,
+                                  Eterm *orig)
+{
+    Eterm gval;
+    Sint nelts;
+    Eterm *ERTS_RESTRICT htop = *hpp;
+
+    nelts = gc_boxed_payload_words(ptr, hdr);
 
     gval    = make_boxed(htop);
     *orig   = gval;
@@ -186,6 +196,13 @@ void erts_offset_off_heap(struct erl_off_heap*, Sint, Eterm*, Eterm*);
 void erts_offset_heap_ptr(Eterm*, Uint, Sint, Eterm*, Eterm*);
 void erts_offset_heap(Eterm*, Uint, Sint, Eterm*, Eterm*);
 void erts_free_heap_frags(struct process* p);
+void erts_mc2_destroy(struct process *p);
+void erts_mc2_merge_offheap(struct process *p);
+int erts_mc2_owns_old_heap(struct process *p);
+Eterm *erts_mc2_next_range(struct process *p, Eterm *from, Eterm **end);
+void erts_mc2_init(void);
+Eterm erts_mc2_get_state(struct process *p, Eterm what);
+Eterm erts_mc2_set_state(struct process *p, Eterm what, Eterm value);
 Eterm erts_max_heap_size_map(ErtsHeapFactory *factory, Sint, Uint);
 int erts_max_heap_size(Eterm, Uint *, Uint *);
 void erts_deallocate_young_generation(Process *c_p);

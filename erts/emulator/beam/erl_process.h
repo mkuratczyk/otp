@@ -1147,6 +1147,7 @@ struct process {
     Eterm *old_hend;            /* Heap pointers for generational GC. */
     Eterm *old_htop;
     Eterm *old_heap;
+    struct erts_mc2 *mc2;       /* Windowed old generation, NULL if unused */
     ErlOffHeap off_heap;	/* Off-heap data updated by copy_struct(). */
     struct erl_off_heap_header* wrt_bins; /* Writable binaries */
     ErlHeapFragment* mbuf;	/* Pointer to heap fragment list */
@@ -1203,6 +1204,10 @@ struct process {
 #endif
 
 };
+
+/* Old generation sizes in words, accounting for the windowed old generation. */
+Uint erts_old_heap_used(const Process *p);
+Uint erts_old_heap_capacity(const Process *p);
 
 extern Eterm erts_init_process_id; /* pid of init process */
 extern const Process erts_invalid_process;

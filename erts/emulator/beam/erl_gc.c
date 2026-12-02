@@ -176,6 +176,8 @@ static void disallow_heap_frag_ref_in_heap(Process *p, Eterm *heap, Eterm *htop)
 static void disallow_heap_frag_ref_in_old_heap(Process* p);
 #endif
 
+#include "erl_gc_mc2.c"
+
 #if defined(ARCH_64)
 # define MAX_HEAP_SIZES 154
 #else
@@ -300,6 +302,7 @@ erts_init_gc(void)
     init_gc_info(&dirty_gc.info);
 
     init_gcireq_alloc();
+    erts_mc2_init();
 }
 
 /*
@@ -703,7 +706,7 @@ check_for_possibly_long_gc(Process *p, Uint ygen_usage)
     sz = ygen_usage;
     sz += p->hend - p->stop;
     if (major)
-	sz += p->old_htop - p->old_heap;
+	sz += erts_old_heap_used(p);
     if (p->sig_qs.flags & FS_ON_HEAP_MSGQ) {
         Sint len, max_len = ERTS_POTENTIALLY_LONG_GC_HSIZE - sz;
         if (max_len < 0)
@@ -922,7 +925,7 @@ do_major_collection:
     }
     if (erts_system_monitor_large_heap != 0) {
 	Uint size = HEAP_SIZE(p);
-	size += OLD_HEAP(p) ? OLD_HEND(p) - OLD_HEAP(p) : 0;
+	size += erts_old_heap_capacity(p);
 	if (size >= erts_system_monitor_large_heap)
 	    monitor_large_heap(p, size);
     }
@@ -1048,7 +1051,7 @@ garbage_collect_hibernate(Process* p, int check_long_gc)
     set_proc_state_gc(p, true);
     ErtsGcQuickSanityCheck(p);
 
-    heap_size = p->heap_sz + (p->old_htop - p->old_heap) + p->mbuf_sz;
+    heap_size = p->heap_sz + erts_old_heap_used(p) + p->mbuf_sz;
     stack_size = STACK_START(p) - STACK_TOP(p);
 
     /* Allocate a new heap and move all living terms to it. Note that this
@@ -1454,7 +1457,7 @@ minor_collection(Process* p, ErlHeapFragment *live_hf_end,
             extra_old_heap_size = erts_next_heap_size(size_before, 1);
             heap_size += extra_old_heap_size;
         } else if (OLD_HEAP(p))
-            heap_size += OLD_HEND(p) - OLD_HEAP(p);
+            heap_size += erts_old_heap_capacity(p);
 
         /* Add potential new young heap size */
         extra_heap_size = next_heap_size(p, stack_size + MAX(size_before,need), 0);
@@ -1469,7 +1472,7 @@ minor_collection(Process* p, ErlHeapFragment *live_hf_end,
      * Allocate an old heap if we don't have one and if we'll need one.
      */
 
-    if (OLD_HEAP(p) == NULL && mature_size != 0) {
+    if (OLD_HEAP(p) == NULL && mature_size != 0 && !(p->mc2 && mc2_attach(p))) {
         Eterm* n_old;
 
         /* Note: We choose a larger heap size than strictly needed,
@@ -1494,7 +1497,10 @@ minor_collection(Process* p, ErlHeapFragment *live_hf_end,
 
     if (OLD_HEAP(p) &&
 	((mature_size <= OLD_HEND(p) - OLD_HTOP(p)) &&
-	 ((p->bin_old_vheap_sz > p->bin_old_vheap)) ) ) {
+	 ((p->bin_old_vheap_sz > p->bin_old_vheap)
+          /* The windowed collector releases old binaries incrementally. */
+          || (MC2_ACTIVE(p) && p->mc2->collect
+              && p->bin_old_vheap < 4 * p->bin_old_vheap_sz)) ) ) {
 	Eterm *prev_old_htop;
 	Uint stack_size, size_after, adjust_size, need_after, new_sz, new_mature;
 
@@ -1535,9 +1541,9 @@ minor_collection(Process* p, ErlHeapFragment *live_hf_end,
 
         if ((HEAP_SIZE(p) > 3000) && (4 * need_after < HEAP_SIZE(p)) &&
             ((HEAP_SIZE(p) > 8000) ||
-             (HEAP_SIZE(p) > (OLD_HEND(p) - OLD_HEAP(p))))) {
+             (HEAP_SIZE(p) > erts_old_heap_capacity(p)))) {
 	    Uint wanted = 3 * need_after;
-	    Uint old_heap_sz = OLD_HEND(p) - OLD_HEAP(p);
+	    Uint old_heap_sz = erts_old_heap_capacity(p);
 
 	    /*
 	     * Additional test to make sure we don't make the heap too small
@@ -1573,8 +1579,11 @@ minor_collection(Process* p, ErlHeapFragment *live_hf_end,
         ASSERT(!MAX_HEAP_SIZE_GET(p) ||
                !(MAX_HEAP_SIZE_FLAGS_GET(p) & MAX_HEAP_SIZE_KILL) ||
                MAX_HEAP_SIZE_GET(p) > (young_gen_usage(p, &debug_tmp) +
-                                       (OLD_HEND(p) - OLD_HEAP(p)) +
+                                       erts_old_heap_capacity(p) +
                                        (HEAP_END(p) - HEAP_TOP(p))));
+
+        if (MC2_ACTIVE(p))
+            size_after += mc2_after_minor(p, objv, nobj, new_mature);
 
 	return gc_cost(size_after, adjust_size);
     }
@@ -1882,7 +1891,7 @@ major_collection(Process* p, ErlHeapFragment *live_hf_end,
      */
 
     size_before = ygen_usage;
-    size_before += p->old_htop - p->old_heap;
+    size_before += erts_old_heap_used(p);
     stack_size = p->hend - p->stop;
 
     new_sz = stack_size + size_before + S_RESERVED;
@@ -1901,7 +1910,7 @@ major_collection(Process* p, ErlHeapFragment *live_hf_end,
         Uint heap_size = size_before;
 
         /* Add unused space in old heap */
-        heap_size += OLD_HEND(p) - OLD_HTOP(p);
+        heap_size += erts_old_heap_capacity(p) - erts_old_heap_used(p);
 
         /* Add stack + unused space in young heap */
         heap_size += HEAP_END(p) - HEAP_TOP(p);
@@ -1961,6 +1970,8 @@ major_collection(Process* p, ErlHeapFragment *live_hf_end,
     size_after = HEAP_TOP(p) - HEAP_START(p) + p->mbuf_sz;
     *recl += size_before - size_after;
 
+    mc2_maybe_auto_enable(p, size_after);
+
     adjusted = adjust_after_fullsweep(p, need, objv, nobj);
 
     ErtsGcQuickSanityCheck(p);
@@ -1984,6 +1995,9 @@ full_sweep_heaps(Process *p,
      * Copy all top-level terms directly referenced by the rootset to
      * the new new_heap.
      */
+
+    if (MC2_ACTIVE(p))
+        erts_mc2_merge_offheap(p);
 
     n = setup_rootset(p, objv, nobj, &rootset);
 
@@ -2057,7 +2071,9 @@ full_sweep_heaps(Process *p,
 	sweep_off_heap(p, 1);
     }
 
-    if (OLD_HEAP(p) != NULL) {       
+    if (MC2_ACTIVE(p)) {
+        mc2_detach(p);
+    } else if (OLD_HEAP(p) != NULL) {
 	ERTS_HEAP_FREE(ERTS_ALC_T_OLD_HEAP,
 		       OLD_HEAP(p),
 		       (OLD_HEND(p) - OLD_HEAP(p)) * sizeof(Eterm));
@@ -3681,13 +3697,12 @@ erts_process_gc_info(Process *p, Uint *sizep, Eterm **hpp,
         AM_bin_old_vheap_block_size
     };
     UWord values[] = {
-        OLD_HEAP(p) ? OLD_HEND(p) - OLD_HEAP(p) + extra_old_heap_block_size
-                    : extra_old_heap_block_size,
+        erts_old_heap_capacity(p) + extra_old_heap_block_size,
         HEAP_SIZE(p) + extra_heap_block,
         MBUF_SIZE(p),
         HIGH_WATER(p) - HEAP_START(p),
         STACK_START(p) - p->stop,
-        OLD_HEAP(p) ? OLD_HTOP(p) - OLD_HEAP(p) : 0,
+        erts_old_heap_used(p),
         HEAP_TOP(p) - HEAP_START(p),
         MSO(p).overhead,
         p->bin_vheap_sz,
@@ -4076,10 +4091,13 @@ erts_dbg_check_heap_terms(int (*check_eterm)(Eterm),
     heap = p->heap;
     htop = real_htop ? real_htop : HEAP_TOP(p);
 
-    if (OLD_HEAP(p) &&
-        !check_all_heap_terms_in_range(check_eterm,
-                                       OLD_HEAP(p), OLD_HTOP(p) /*OLD_HEND(p)*/)) {
-        return 0;
+    {
+        Eterm *start, *end;
+        for (start = erts_mc2_next_range(p, NULL, &end); start;
+             start = erts_mc2_next_range(p, end, &end)) {
+            if (!check_all_heap_terms_in_range(check_eterm, start, end))
+                return 0;
+        }
     }
 
     if (!check_all_heap_terms_in_range(check_eterm, heap, htop)) {

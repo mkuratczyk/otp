@@ -12592,6 +12592,7 @@ erl_create_process(Process* parent, /* Parent of process (default group leader).
 
     p->heap = (Eterm *) ERTS_HEAP_ALLOC(ERTS_ALC_T_HEAP, sizeof(Eterm)*sz);
     p->old_hend = p->old_htop = p->old_heap = NULL;
+    p->mc2 = NULL;
     p->high_water = p->heap;
     p->gen_gcs = 0;
     p->hend = p->heap + sz;
@@ -13245,6 +13246,7 @@ void erts_init_empty_process(Process *p)
     p->old_hend = NULL;
     p->old_htop = NULL;
     p->old_heap = NULL;
+    p->mc2 = NULL;
     p->mbuf = NULL;
     p->msg_frag = NULL;
     p->mbuf_sz = 0;
@@ -13447,6 +13449,7 @@ delete_process(Process* p)
     }
 
     /* Clean binaries and funs */
+    erts_mc2_merge_offheap(p);
     erts_cleanup_offheap(&p->off_heap);
     erts_cleanup_offheap_list(p->wrt_bins);
 
@@ -13466,7 +13469,7 @@ delete_process(Process* p)
 
     erts_deallocate_young_generation(p);
 
-    if (p->old_heap != NULL) {
+    if (p->old_heap != NULL && !erts_mc2_owns_old_heap(p)) {
 
 #ifdef DEBUG
 	sys_memset(p->old_heap, DEBUG_BAD_BYTE,
@@ -13476,6 +13479,7 @@ delete_process(Process* p)
 		       p->old_heap,
 		       (p->old_hend-p->old_heap)*sizeof(Eterm));
     }
+    erts_mc2_destroy(p);
 
     erts_erase_dicts(p);
 

@@ -359,8 +359,11 @@ void erts_check_heap(Process *p)
     ErlHeapFragment* bp = MBUF(p);
 
     erts_check_memory(p,HEAP_START(p),HEAP_TOP(p));
-    if (OLD_HEAP(p) != NULL) {
-        erts_check_memory(p,OLD_HEAP(p),OLD_HTOP(p));
+    {
+        Eterm *start, *end;
+        for (start = erts_mc2_next_range(p, NULL, &end); start;
+             start = erts_mc2_next_range(p, end, &end))
+            erts_check_memory(p, start, end);
     }
 
     while (bp) {

@@ -986,7 +986,7 @@ erts_check_copy_literals_gc_need_max_reds(Process *c_p)
     words += c_p->htop - c_p->heap; /* new heap */
     if (c_p->abandoned_heap)
         words += c_p->heap_sz; /* abandoned heap */
-    words += c_p->old_htop - c_p->old_heap; /* old heap */
+    words += erts_old_heap_used(c_p); /* old heap */
     if (c_p->dictionary) {
 	Eterm* start = ERTS_PD_START(c_p->dictionary);
 	Eterm* end = start + ERTS_PD_SIZE(c_p->dictionary);
@@ -1042,9 +1042,15 @@ erts_check_copy_literals_gc_need(Process *c_p, int *redsp,
 			  literals, lit_bsize))
 	    goto done;
     }
-    scanned += c_p->old_htop - c_p->old_heap;
-    if (any_heap_refs(c_p->old_heap, c_p->old_htop, literals, lit_bsize))
-	goto done;
+    {
+        Eterm *start, *end;
+        for (start = erts_mc2_next_range(c_p, NULL, &end); start;
+             start = erts_mc2_next_range(c_p, end, &end)) {
+            scanned += end - start;
+            if (any_heap_refs(start, end, literals, lit_bsize))
+                goto done;
+        }
+    }
 
     /* Check dictionary */
     if (c_p->dictionary) {

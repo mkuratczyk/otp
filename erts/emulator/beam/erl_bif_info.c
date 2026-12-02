@@ -2024,8 +2024,7 @@ process_info_aux(Process *c_p,
 	Uint hsz = 0;
 
 	total_heap_size = rp->heap_sz;
-	if (rp->old_hend && rp->old_heap)
-	    total_heap_size += rp->old_hend - rp->old_heap;
+	total_heap_size += erts_old_heap_capacity(rp);
 
 	total_heap_size += rp->mbuf_sz;
 
@@ -4356,6 +4355,9 @@ BIF_RETTYPE erts_debug_get_internal_state_1(BIF_ALIST_1)
     }
 
     if (is_atom(BIF_ARG_1)) {
+        Eterm mc2_res = erts_mc2_get_state(BIF_P, BIF_ARG_1);
+        if (is_value(mc2_res))
+            BIF_RET(mc2_res);
 	if (ERTS_IS_ATOM_STR("reds_left", BIF_ARG_1)) {
 	    /* Used by (emulator) */
 	    BIF_RET(make_small((Uint) ERTS_BIF_REDS_LEFT(BIF_P)));
@@ -5071,6 +5073,11 @@ BIF_RETTYPE erts_debug_set_internal_state_2(BIF_ALIST_2)
     }
 
     if (is_atom(BIF_ARG_1)) {
+        Eterm mc2_res = erts_mc2_set_state(BIF_P, BIF_ARG_1, BIF_ARG_2);
+        if (mc2_res == am_badarg)
+            BIF_ERROR(BIF_P, BADARG);
+        if (is_value(mc2_res))
+            BIF_RET(mc2_res);
 	
 	if (ERTS_IS_ATOM_STR("reds_left", BIF_ARG_1)) {
 	    Sint reds;
