@@ -1349,6 +1349,15 @@ erts_old_heap_capacity(const Process *p)
     return p->old_hend - p->old_heap;
 }
 
+/* The old-heap size that young-heap sizing should assume: stock heaps
+ * fill up to their size before a full sweep, ours to the trigger. */
+static Uint
+mc2_old_heap_sizing(Process *p)
+{
+    Uint cap = erts_old_heap_capacity(p);
+    return MC2_ACTIVE(p) && p->mc2->collect ? MAX(cap, p->mc2->trigger) : cap;
+}
+
 Eterm
 erts_mc2_get_state(Process *p, Eterm what)
 {
@@ -1436,6 +1445,7 @@ erts_mc2_set_state(Process *p, Eterm what, Eterm value)
 
 #else /* !ERTS_MC2_SUPPORTED */
 
+static ERTS_INLINE Uint mc2_old_heap_sizing(Process *p) { return erts_old_heap_capacity(p); }
 static ERTS_INLINE int mc2_attach(Process *p) { (void) p; return 0; }
 static ERTS_INLINE void mc2_detach(Process *p) { (void) p; }
 static ERTS_INLINE Uint mc2_after_minor(Process *p, Eterm *objv, int nobj, Uint promoted)

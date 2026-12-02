@@ -1541,9 +1541,9 @@ minor_collection(Process* p, ErlHeapFragment *live_hf_end,
 
         if ((HEAP_SIZE(p) > 3000) && (4 * need_after < HEAP_SIZE(p)) &&
             ((HEAP_SIZE(p) > 8000) ||
-             (HEAP_SIZE(p) > erts_old_heap_capacity(p)))) {
+             (HEAP_SIZE(p) > mc2_old_heap_sizing(p)))) {
 	    Uint wanted = 3 * need_after;
-	    Uint old_heap_sz = erts_old_heap_capacity(p);
+	    Uint old_heap_sz = mc2_old_heap_sizing(p);
 
 	    /*
 	     * Additional test to make sure we don't make the heap too small
